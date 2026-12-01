@@ -1,16 +1,22 @@
 // Rental Property Occupancy and Cash Flow Manager
-// EECE 7205 Mini Project - Iteration 3 prototype
+// EECE 7205 Mini Project - Iteration 4 (final)
 // Author: Dhanush Karthik Ravichandran
 //
-// Build: g++ -std=c++17 -Wall -Wextra -o rental_manager src/main.cpp
-// Run:   ./rental_manager            (uses ./data)
-//        ./rental_manager <dataDir>  (uses another folder with the same 3 CSV files)
+// Build: g++ -std=c++17 -Wall -Wextra -O2 -o rental_manager src/main.cpp
+// Run:   ./rental_manager                    (uses ./data)
+//        ./rental_manager <dataDir>          (another folder with the same 3 CSV files)
+//        ./rental_manager --benchmark        (algorithm comparison, writes benchmark_results.csv)
+//        ./rental_manager --benchmark quick  (small, fast version used by CI)
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -291,6 +297,7 @@ bool loadTransactions(const string& filename, vector<Transaction>& transactions,
     if (!in) return false;
     string line;
     int lineNo = 0;
+    set<int> seenIds;  // Iteration 4 bug fix: duplicate transaction IDs were accepted and double-counted
     getline(in, line);
     lineNo++;
     while (getline(in, line)) {
@@ -314,6 +321,7 @@ bool loadTransactions(const string& filename, vector<Transaction>& transactions,
         if (t.type != "RENT" && t.type != "EXPENSE") { cout << where << "(type must be RENT or EXPENSE).\n"; continue; }
         if (t.type == "RENT" && findRoomById(rooms, t.roomId) == -1) { cout << where << "(rent for unknown room '" << t.roomId << "').\n"; continue; }
         if (!parseLongLong(f[6], t.amount) || t.amount <= 0 || t.amount > MAX_AMOUNT) { cout << where << "(amount '" << f[6] << "' is not a positive whole number).\n"; continue; }
+        if (!seenIds.insert(t.id).second) { cout << where << "(duplicate transaction ID " << t.id << ").\n"; continue; }
         transactions.push_back(t);
     }
     return true;
@@ -359,11 +367,12 @@ void showMenu() {
          << "  4. Move in tenant\n"
          << "  5. Move out tenant\n"
          << "  6. Record rent payment\n"
-         << "  7. Record expense          (Iteration 4)\n"
+         << "  7. Record expense\n"
          << "  8. Monthly cash flow report\n"
          << "  9. Pending rent report\n"
-         << " 10. Update room             (Iteration 4)\n"
+         << " 10. Update room (rent or maintenance)\n"
          << " 11. Save\n"
+         << " 12. Compare pending-rent algorithms\n"
          << "  0. Exit\n";
 }
 
@@ -481,6 +490,12 @@ bool recordRentPayment(const vector<Room>& rooms, vector<Transaction>& transacti
     if (inputClosed) return false;
     string date = getValidDate("  Payment date (YYYY-MM-DD): ");
     if (inputClosed) return false;
+    // Iteration 4 bug fix: a payment dated before the move-in was accepted but never counted.
+    if (date < rooms[idx].moveInDate) {
+        cout << "  Payment date " << date << " is before " << rooms[idx].tenantName << "'s move-in date ("
+             << rooms[idx].moveInDate << "). Not recorded.\n";
+        return false;
+    }
     Transaction t{nextTransactionId(transactions), date, rooms[idx].propertyId, id, "RENT", "Rent", amount, "Rent payment"};
     transactions.push_back(t);
     cout << "  Recorded " << formatUSD(amount) << " from " << rooms[idx].tenantName << " (" << id << "), txn " << t.id << ".\n";
@@ -518,43 +533,347 @@ void monthlyCashFlowReport(const vector<Property>& properties, const vector<Tran
     if (matched == 0) cout << "  No transactions recorded for " << month << ".\n";
 }
 
-// CORE OPERATION 2 (approach 1, nested loops): pending rent per occupied room.
-// For each occupied room, scan every transaction and add up the rent paid in the month.
-// O(R * T) time, O(R) extra space for the result list.
+// ----------------------------------------------------------------------------
+// Record expense (menu 7) and update room (menu 10) - completed in Iteration 4
+// ----------------------------------------------------------------------------
+const vector<string> EXPENSE_CATEGORIES = {"Maintenance", "Utilities", "Cleaning", "Repairs", "Other"};
+
+bool recordExpense(const vector<Property>& properties, vector<Transaction>& transactions) {
+    string prop = toUpper(readLine("  Property ID (P1-P6): "));
+    if (inputClosed) return false;
+    if (findPropertyIndex(properties, prop) == -1) { cout << "  No property with ID " << prop << ".\n"; return false; }
+    string category;
+    while (category.empty()) {
+        string entered = toLower(readLine("  Category (Maintenance, Utilities, Cleaning, Repairs, Other): "));
+        if (inputClosed) return false;
+        for (const string& c : EXPENSE_CATEGORIES)
+            if (toLower(c) == entered) category = c;
+        if (category.empty()) cout << "  Unknown category. Choose one of the five listed.\n";
+    }
+    long long amount = getValidInt("  Amount (USD): ", 1, MAX_AMOUNT);
+    if (inputClosed) return false;
+    string date = getValidDate("  Date (YYYY-MM-DD): ");
+    if (inputClosed) return false;
+    string note = readLine("  Note (optional): ");
+    if (inputClosed) return false;
+    if (note.find(',') != string::npos) { cout << "  Note cannot contain commas. Not recorded.\n"; return false; }
+    Transaction t{nextTransactionId(transactions), date, prop, "", "EXPENSE", category, amount, note.empty() ? category : note};
+    transactions.push_back(t);
+    cout << "  Recorded " << category << " expense of " << formatUSD(amount) << " for " << prop << " on " << date
+         << ", txn " << t.id << ".\n";
+    return true;
+}
+
+bool updateRoom(vector<Room>& rooms) {
+    string id = toUpper(readLine("  Room ID: "));
+    if (inputClosed) return false;
+    int idx = findRoomById(rooms, id);
+    if (idx == -1) { cout << "  Room not found.\n"; return false; }
+    Room& r = rooms[idx];
+    cout << "  " << r.id << ": rent " << formatUSD(r.monthlyRent) << ", status " << r.status << ".\n"
+         << "  1. Change monthly rent   2. Mark under maintenance   3. Maintenance finished   0. Cancel\n";
+    long long choice = getValidInt("  Choice: ", 0, 3);
+    if (inputClosed || choice == 0) return false;
+    if (choice == 1) {
+        long long rent = getValidInt("  New monthly rent (USD): ", MIN_RENT, MAX_RENT);
+        if (inputClosed) return false;
+        if (rent == r.monthlyRent) { cout << "  Rent is already " << formatUSD(rent) << ". No change.\n"; return false; }
+        cout << "  Rent for " << r.id << " changed from " << formatUSD(r.monthlyRent) << " to " << formatUSD(rent) << ".\n";
+        r.monthlyRent = rent;
+        return true;
+    }
+    if (choice == 2) {
+        if (r.status != "Vacant") { cout << "  Only a vacant room can be marked under maintenance (" << r.id << " is " << r.status << ").\n"; return false; }
+        r.status = "Maintenance";
+        cout << "  " << r.id << " is now under maintenance.\n";
+        return true;
+    }
+    if (r.status != "Maintenance") { cout << "  " << r.id << " is not under maintenance.\n"; return false; }
+    r.status = "Vacant";
+    cout << "  " << r.id << " is now Vacant and available.\n";
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// CORE PROBLEM: pending rent for a month.
+// For every room that was occupied during the month, find the rent paid in that
+// month and report rooms that paid less than their monthly rent.
+// Both approaches return the same rows in room-ID order.
+// ----------------------------------------------------------------------------
+struct PendingRow {
+    int room;        // index into rooms
+    long long paid;  // rent paid in the month
+};
+
+struct AlgoStats {
+    long long steps = 0;       // records examined + binary-search probes
+    size_t auxBytes = 0;       // extra working memory, not counting the output rows
+};
+
+// A room is checked if it is occupied and the tenant moved in on or before the month.
+bool isChecked(const Room& r, const string& month) {
+    return r.status == "Occupied" && r.moveInDate.substr(0, 7) <= month;
+}
+
+// APPROACH 1 - nested loops. For each checked room, scan every transaction.
+// Time O(R + C*T), C = checked rooms; auxiliary space O(1).
+vector<PendingRow> pendingNested(const vector<Room>& rooms, const vector<Transaction>& transactions,
+                                 const string& month, AlgoStats& st) {
+    st = AlgoStats();
+    vector<PendingRow> rows;
+    for (size_t i = 0; i < rooms.size(); i++) {
+        const Room& r = rooms[i];
+        st.steps++;
+        if (!isChecked(r, month)) continue;
+        long long paid = 0;
+        for (const Transaction& t : transactions) {
+            st.steps++;
+            if (t.type == "RENT" && t.roomId == r.id && t.date.compare(0, 7, month) == 0) paid += t.amount;
+        }
+        if (paid < r.monthlyRent) rows.push_back({static_cast<int>(i), paid});
+    }
+    return rows;
+}
+
+// Binary search that also counts its probes.
+int findRoomByIdCounted(const vector<Room>& rooms, const string& id, long long& probes) {
+    int low = 0, high = static_cast<int>(rooms.size()) - 1;
+    while (low <= high) {
+        int mid = low + (high - low) / 2;
+        probes++;
+        if (rooms[mid].id == id) return mid;
+        if (rooms[mid].id < id) low = mid + 1;
+        else high = mid - 1;
+    }
+    return -1;
+}
+
+// APPROACH 2 - single pass + binary search. One pass over the transactions sends
+// each payment to its room's slot in paid[]; one pass over the rooms reports shortfalls.
+// Precondition: rooms sorted by ID (kept by loadRooms). Time O(T log R + R); auxiliary space O(R).
+vector<PendingRow> pendingIndexed(const vector<Room>& rooms, const vector<Transaction>& transactions,
+                                  const string& month, AlgoStats& st) {
+    st = AlgoStats();
+    vector<long long> paid(rooms.size(), 0);
+    st.auxBytes = paid.capacity() * sizeof(long long);
+    for (const Transaction& t : transactions) {
+        st.steps++;
+        if (t.type != "RENT" || t.date.compare(0, 7, month) != 0) continue;
+        int i = findRoomByIdCounted(rooms, t.roomId, st.steps);
+        if (i != -1) paid[i] += t.amount;
+    }
+    vector<PendingRow> rows;
+    for (size_t i = 0; i < rooms.size(); i++) {
+        st.steps++;
+        if (isChecked(rooms[i], month) && paid[i] < rooms[i].monthlyRent) rows.push_back({static_cast<int>(i), paid[i]});
+    }
+    return rows;
+}
+
+bool sameRows(const vector<PendingRow>& a, const vector<PendingRow>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (a[i].room != b[i].room || a[i].paid != b[i].paid) return false;
+    return true;
+}
+
 void pendingRentReport(const vector<Room>& rooms, const vector<Transaction>& transactions, const string& month) {
+    AlgoStats st;
+    vector<PendingRow> rows = pendingIndexed(rooms, transactions, month, st);   // the faster approach
     cout << "\n  PENDING RENT FOR " << month << "\n";
     cout << "  " << left << setw(9) << "Room" << setw(20) << "Tenant" << right << setw(8) << "Rent" << setw(9) << "Paid"
          << setw(9) << "Due" << "  Status\n";
     cout << "  " << string(64, '-') << "\n";
     int unpaid = 0, partial = 0, checked = 0;
     long long totalDue = 0;
-    for (const Room& r : rooms) {
-        if (r.status != "Occupied") continue;
-        if (r.moveInDate.substr(0, 7) > month) continue;  // tenant had not moved in yet
-        checked++;
-        long long paid = 0;
-        for (const Transaction& t : transactions)
-            if (t.type == "RENT" && t.roomId == r.id && t.date.substr(0, 7) == month) paid += t.amount;
-        if (paid >= r.monthlyRent) continue;
-        long long due = r.monthlyRent - paid;
-        string status = paid == 0 ? "UNPAID" : "PARTIAL";
-        if (paid == 0) unpaid++; else partial++;
+    for (const Room& r : rooms)
+        if (isChecked(r, month)) checked++;
+    for (const PendingRow& row : rows) {
+        const Room& r = rooms[row.room];
+        long long due = r.monthlyRent - row.paid;
+        if (row.paid == 0) unpaid++; else partial++;
         totalDue += due;
         cout << "  " << left << setw(9) << r.id << setw(20) << r.tenantName << right << setw(8) << formatUSD(r.monthlyRent)
-             << setw(9) << formatUSD(paid) << setw(9) << formatUSD(due) << "  " << status << "\n";
+             << setw(9) << formatUSD(row.paid) << setw(9) << formatUSD(due) << "  " << (row.paid == 0 ? "UNPAID" : "PARTIAL") << "\n";
     }
     cout << "  " << string(64, '-') << "\n";
-    // Bug fix (found by test T12): with no occupied rooms, the old code printed
-    // "All occupied rooms are fully paid", which is misleading.
     if (checked == 0) cout << "  No occupied rooms to check for " << month << ".\n";
     else if (unpaid + partial == 0) cout << "  All " << checked << " occupied rooms are fully paid for " << month << ".\n";
     else cout << "  " << unpaid << " unpaid, " << partial << " partial. Total outstanding: " << formatUSD(totalDue) << "\n";
 }
 
 // ----------------------------------------------------------------------------
+// Timing helpers
+// ----------------------------------------------------------------------------
+struct Timing {
+    double meanMs = 0, minMs = 0, sdMs = 0;
+    int reps = 0, trials = 0;
+};
+
+// Runs fn in 'trials' trials. Each trial repeats fn enough times to last >= minTrialMs,
+// so short runs are still measured reliably. Reports time per call.
+template <typename Fn>
+Timing timeIt(Fn fn, int trials, double minTrialMs) {
+    using clock = chrono::steady_clock;
+    auto t0 = clock::now();
+    fn();  // warm-up, also used to choose the repeat count
+    double once = chrono::duration<double, milli>(clock::now() - t0).count();
+    int reps = once >= minTrialMs ? 1 : static_cast<int>(ceil(minTrialMs / max(once, 1e-4)));
+    vector<double> perCall;
+    for (int k = 0; k < trials; k++) {
+        auto a = clock::now();
+        for (int i = 0; i < reps; i++) fn();
+        perCall.push_back(chrono::duration<double, milli>(clock::now() - a).count() / reps);
+    }
+    Timing tm;
+    tm.reps = reps;
+    tm.trials = trials;
+    for (double x : perCall) tm.meanMs += x;
+    tm.meanMs /= trials;
+    tm.minMs = *min_element(perCall.begin(), perCall.end());
+    for (double x : perCall) tm.sdMs += (x - tm.meanMs) * (x - tm.meanMs);
+    tm.sdMs = trials > 1 ? sqrt(tm.sdMs / (trials - 1)) : 0.0;
+    return tm;
+}
+
+volatile size_t benchSink = 0;   // keeps the optimizer from removing timed calls
+
+// Menu 12: runs both approaches on the loaded data, checks they agree, and times them.
+void compareAlgorithms(const vector<Room>& rooms, const vector<Transaction>& transactions) {
+    string month = getValidMonth("  Month (YYYY-MM): ");
+    if (inputClosed) return;
+    AlgoStats s1, s2;
+    vector<PendingRow> a = pendingNested(rooms, transactions, month, s1);
+    vector<PendingRow> b = pendingIndexed(rooms, transactions, month, s2);
+    Timing t1 = timeIt([&] { AlgoStats s; benchSink += pendingNested(rooms, transactions, month, s).size(); }, 5, 20.0);
+    Timing t2 = timeIt([&] { AlgoStats s; benchSink += pendingIndexed(rooms, transactions, month, s).size(); }, 5, 20.0);
+    cout << "\n  PENDING-RENT ALGORITHMS, " << rooms.size() << " rooms, " << transactions.size() << " transactions, " << month << "\n";
+    cout << "  " << left << setw(30) << "Approach" << right << setw(12) << "ms / run" << setw(12) << "steps" << setw(12) << "aux bytes"
+         << setw(8) << "rows\n";
+    cout << "  " << string(73, '-') << "\n" << fixed << setprecision(4);
+    cout << "  " << left << setw(30) << "1. Nested loops" << right << setw(12) << t1.meanMs << setw(12) << s1.steps << setw(12)
+         << s1.auxBytes << setw(7) << a.size() << "\n";
+    cout << "  " << left << setw(30) << "2. Single pass + binary search" << right << setw(12) << t2.meanMs << setw(12) << s2.steps
+         << setw(12) << s2.auxBytes << setw(7) << b.size() << "\n";
+    cout << setprecision(1);
+    cout << "  Same result: " << (sameRows(a, b) ? "YES" : "NO - MISMATCH") << ".  ";
+    if (rooms.empty() || transactions.empty()) cout << "Speed-up: n/a (no rooms or transactions to process)\n";
+    else cout << "Speed-up: " << t1.meanMs / t2.meanMs << "x  (mean of 5 trials, " << t1.reps << " / " << t2.reps
+              << " calls per trial)\n";
+    cout.unsetf(ios::floatfield);
+}
+
+// ----------------------------------------------------------------------------
+// Benchmark mode: synthetic datasets of increasing size
+// ----------------------------------------------------------------------------
+// Portable generator: xorshift64* gives identical numbers on every compiler
+// (std::uniform_int_distribution and std::shuffle do not).
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed ? seed : 1) {}
+    uint64_t next() { s ^= s >> 12; s ^= s << 25; s ^= s >> 27; return s * 2685821657736338717ULL; }
+    int below(int n) { return static_cast<int>(next() % static_cast<uint64_t>(n)); }
+};
+
+struct Dataset {
+    vector<Property> properties;
+    vector<Room> rooms;
+    vector<Transaction> transactions;
+    string lastMonth;
+};
+
+// 6 properties x roomsPerProperty rooms; 'months' months of history starting 2024-01.
+// Rooms: 90% occupied, 8% vacant, 2% maintenance; rent 310-365 in steps of 5.
+// Each month every occupied room pays in full (94%), half (3%) or nothing (3%),
+// and each property records 4 expenses. Payments inside a month are shuffled.
+Dataset generateDataset(int roomsPerProperty, int months, uint64_t seed) {
+    Rng rng(seed);
+    Dataset d;
+    for (int p = 1; p <= 6; p++) d.properties.push_back({"P" + to_string(p), "Property " + to_string(p), "Area " + to_string(p)});
+    for (int p = 1; p <= 6; p++)
+        for (int n = 1; n <= roomsPerProperty; n++) {
+            ostringstream id;
+            id << "P" << p << "-" << setw(3) << setfill('0') << n;
+            Room r{id.str(), "P" + to_string(p), 310 + 5 * rng.below(12), "Vacant", "", ""};
+            int roll = rng.below(100);
+            if (roll < 90) { r.status = "Occupied"; r.tenantName = "Tenant " + r.id; r.moveInDate = "2023-12-01"; }
+            else if (roll < 92) r.status = "Maintenance";
+            d.rooms.push_back(r);
+        }
+    int txnId = 1;
+    const char* cats[] = {"Maintenance", "Utilities", "Cleaning", "Repairs"};
+    for (int m = 0; m < months; m++) {
+        ostringstream ym;
+        ym << 2024 + m / 12 << "-" << setw(2) << setfill('0') << (m % 12) + 1;
+        d.lastMonth = ym.str();
+        vector<Transaction> month;
+        for (const Room& r : d.rooms) {
+            if (r.status != "Occupied") continue;
+            int roll = rng.below(100);
+            if (roll >= 97) continue;                                      // unpaid
+            long long amt = roll >= 94 ? r.monthlyRent / 2 : r.monthlyRent;  // partial or full
+            month.push_back({0, ym.str() + "-0" + to_string(1 + rng.below(9)), r.propertyId, r.id, "RENT", "Rent", amt, "rent"});
+        }
+        for (const Property& p : d.properties)
+            for (int k = 0; k < 4; k++)
+                month.push_back({0, ym.str() + "-2" + to_string(rng.below(9)), p.id, "", "EXPENSE", cats[k], 100 + rng.below(900), "exp"});
+        for (int i = static_cast<int>(month.size()) - 1; i > 0; i--) swap(month[i], month[rng.below(i + 1)]);  // Fisher-Yates
+        for (Transaction& t : month) { t.id = txnId++; d.transactions.push_back(t); }
+    }
+    return d;
+}
+
+int runBenchmark(bool quick) {
+    struct Case { string experiment; int roomsPerProperty; int months; };
+    vector<Case> cases;
+    if (quick) {
+        cases = {{"A", 21, 12}, {"A", 105, 12}, {"A", 210, 12}};
+    } else {
+        for (int rpp : {21, 105, 210, 420, 840}) cases.push_back({"A", rpp, 12});   // grow rooms, 12 months
+        for (int m : {3, 24, 48}) cases.push_back({"B", 210, m});                  // 1,260 rooms, grow history
+    }
+    const int trials = quick ? 1 : 5;
+    const double minTrialMs = quick ? 1.0 : 100.0;
+    ofstream csv("benchmark_results.csv");
+    csv << "experiment,rooms,months,transactions,checked_rooms,pending_rows,algorithm,mean_ms,min_ms,sd_ms,trials,calls_per_trial,steps,aux_bytes,same_result\n";
+    cout << "Pending-rent benchmark (" << (quick ? "quick" : "full") << "), " << trials << " trial(s) per point\n";
+    cout << left << setw(4) << "Exp" << right << setw(7) << "Rooms" << setw(8) << "Months" << setw(9) << "Txns" << setw(13) << "A1 ms"
+         << setw(13) << "A2 ms" << setw(10) << "Speedup" << setw(14) << "A1 steps" << setw(12) << "A2 steps" << setw(11) << "A2 aux B"
+         << setw(7) << "Same" << "\n";
+    bool allSame = true;
+    for (const Case& c : cases) {
+        Dataset d = generateDataset(c.roomsPerProperty, c.months, 7205);
+        int checked = 0;
+        for (const Room& r : d.rooms) if (isChecked(r, d.lastMonth)) checked++;
+        AlgoStats s1, s2;
+        vector<PendingRow> a = pendingNested(d.rooms, d.transactions, d.lastMonth, s1);
+        vector<PendingRow> b = pendingIndexed(d.rooms, d.transactions, d.lastMonth, s2);
+        bool same = sameRows(a, b);
+        allSame = allSame && same;
+        Timing t1 = timeIt([&] { AlgoStats s; benchSink += pendingNested(d.rooms, d.transactions, d.lastMonth, s).size(); }, trials, minTrialMs);
+        Timing t2 = timeIt([&] { AlgoStats s; benchSink += pendingIndexed(d.rooms, d.transactions, d.lastMonth, s).size(); }, trials, minTrialMs);
+        cout << left << setw(4) << c.experiment << right << setw(7) << d.rooms.size() << setw(8) << c.months << setw(9)
+             << d.transactions.size() << fixed << setprecision(3) << setw(13) << t1.meanMs << setw(13) << t2.meanMs
+             << setprecision(0) << setw(9) << t1.meanMs / t2.meanMs << "x" << setw(14) << s1.steps << setw(12) << s2.steps
+             << setw(11) << s2.auxBytes << setw(7) << (same ? "yes" : "NO") << "\n";
+        cout.unsetf(ios::floatfield);
+        const Timing* tt[2] = {&t1, &t2};
+        const AlgoStats* ss[2] = {&s1, &s2};
+        for (int k = 0; k < 2; k++)
+            csv << c.experiment << ',' << d.rooms.size() << ',' << c.months << ',' << d.transactions.size() << ',' << checked
+                << ',' << a.size() << ',' << (k == 0 ? "nested" : "single_pass_binary") << ',' << setprecision(6) << tt[k]->meanMs
+                << ',' << tt[k]->minMs << ',' << tt[k]->sdMs << ',' << tt[k]->trials << ',' << tt[k]->reps << ','
+                << ss[k]->steps << ',' << ss[k]->auxBytes << ',' << (same ? "yes" : "no") << '\n';
+    }
+    cout << "Results written to benchmark_results.csv. Both approaches agree on every dataset: " << (allSame ? "YES" : "NO") << "\n";
+    return allSame ? 0 : 1;
+}
+
+// ----------------------------------------------------------------------------
 // Main program flow
 // ----------------------------------------------------------------------------
 int main(int argc, char* argv[]) {
+    if (argc > 1 && string(argv[1]) == "--benchmark") return runBenchmark(argc > 2 && string(argv[2]) == "quick");
     string dataDir = argc > 1 ? argv[1] : "data";
     vector<Property> properties;
     vector<Room> rooms;
@@ -573,7 +892,7 @@ int main(int argc, char* argv[]) {
     bool unsaved = false;
     while (true) {
         showMenu();
-        long long choice = getValidInt("Choose an option: ", 0, 11);
+        long long choice = getValidInt("Choose an option: ", 0, 12);
         if (inputClosed) break;
         string month;
         switch (choice) {
@@ -583,7 +902,9 @@ int main(int argc, char* argv[]) {
             case 4: if (moveInTenant(rooms)) unsaved = true; break;
             case 5: if (moveOutTenant(rooms)) unsaved = true; break;
             case 6: if (recordRentPayment(rooms, transactions)) unsaved = true; break;
-            case 7: case 10: cout << "  This option is planned for Iteration 4.\n"; break;
+            case 7: if (recordExpense(properties, transactions)) unsaved = true; break;
+            case 10: if (updateRoom(rooms)) unsaved = true; break;
+            case 12: compareAlgorithms(rooms, transactions); break;
             case 8:
                 month = getValidMonth("  Month (YYYY-MM): ");
                 if (!inputClosed) monthlyCashFlowReport(properties, transactions, month);
